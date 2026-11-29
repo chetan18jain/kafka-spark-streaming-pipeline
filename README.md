@@ -20,6 +20,52 @@ producer.py                 Kafka topic            stream_to_delta.py
                                               batch_validation.py (counts/QA)
 ```
 
+## Exactly-once delivery
+
+Exactly-once here is not one feature — it is three mechanisms that
+cover three different failure windows. Any one of them alone still
+duplicates or loses rows.
+
+**1. Checkpoint offsets — the restart window.** The streaming query
+writes Kafka offsets and query state to `data/checkpoints/events`
+after every micro-batch. On restart it resumes from the last
+checkpointed offsets, so only uncommitted offsets are replayed.
+Nothing before the checkpoint is ever re-read.
+
+**2. Delta batch id — the crash-between-commit-and-checkpoint
+window.** Each micro-batch is written to Delta as a single
+transaction, and the batch id is recorded in the Delta transaction
+log. If the job crashes after the Delta commit but before the
+checkpoint advances, the next run replays the same batch id — and
+Delta recognises it as already committed, so the batch is not
+written a second time. The transaction log is what makes a replayed
+micro-batch a no-op instead of a duplicate.
+
+**3. Dedupe on `event_id` — the producer window.** The producer is
+at-least-once by nature: a retry after a timeout resends an event
+that may already be in the topic. `dropDuplicates(["event_id"])`
+absorbs those retries, keyed on the UUID the producer generated.
+Dedupe state is bounded by the 10-minute watermark, so a retry
+arriving later than that is dropped with the late data instead.
+
+The three windows, in order:
+
+| Failure | What happens | What saves it |
+|---|---|---|
+| Crash mid-batch | Offsets not checkpointed | Replay re-reads uncommitted offsets only |
+| Crash after Delta commit, before checkpoint | Same batch id replayed | Delta log already holds the batch id — no second write |
+| Producer retry | Same `event_id` in the topic twice | `dropDuplicates` on `event_id` |
+
+Two honest limits. First, the checkpoint and the Delta table live
+and die together: delete one without the other and recovery is
+inconsistent — a fresh checkpoint with an existing table re-reads
+from `startingOffsets=latest` and skips history, while a kept
+checkpoint with a deleted table resumes offsets the table has never
+seen. Second, dedupe only works when the retry carries the same
+`event_id`. If the producer generates a *new* id for the same
+real-world event, no stream-side mechanism can tell the two apart —
+that needs idempotency at the source, not in the pipeline.
+
 ## Run it locally
 
 ```bash
@@ -40,11 +86,9 @@ python src/batch_validation.py            # terminal 3: verify the table
   stopped instead of re-reading the topic, and the checkpoint is the
   single source of recovery truth: delete the Delta table without the
   checkpoint (or vice versa) and the pair is inconsistent.
-- **Exactly-once** — Kafka offsets in the checkpoint + Delta's
-  transactional appends mean each micro-batch is committed once; a
-  crash between micro-batches replays uncommitted offsets only.
-  `dropDuplicates` on `event_id` additionally absorbs producer retries,
-  which are at-least-once by nature.
+- **Exactly-once** — checkpoint offsets + Delta batch-id commits +
+  dedupe on `event_id`: three mechanisms for three failure windows.
+  See [Exactly-once delivery](#exactly-once-delivery) above.
 - **Late-arriving data** — `withWatermark("event_time", "10 minutes")`
   tells Spark how long to keep state for an event-time window: events
   up to 10 minutes late are accepted, later ones are dropped, and state
