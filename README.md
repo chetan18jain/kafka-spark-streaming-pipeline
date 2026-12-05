@@ -79,6 +79,41 @@ spark-submit --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1,io.delt
 python src/batch_validation.py            # terminal 3: verify the table
 ```
 
+## Reset, replay and troubleshooting
+
+**Start over cleanly.** The checkpoint and the Delta table are a pair
+— delete both together, never one alone:
+
+```bash
+rm -rf data/checkpoints/events data/delta/events
+```
+
+A fresh checkpoint with an old table re-reads from
+`startingOffsets=latest` and skips the topic's history; a kept
+checkpoint with a deleted table resumes offsets the table has never
+seen. Either way the pair is inconsistent (see
+[Exactly-once delivery](#exactly-once-delivery)).
+
+**Replay the topic from the beginning.** `stream_to_delta.py` starts
+with `startingOffsets=latest`, so a fresh run only sees events the
+producer emits after it starts. To replay what is already in the
+topic, change that option to `"earliest"` for one run, then set it
+back — or simply re-run the producer after the reset above.
+
+**Stream job fails to connect.** The job needs the broker up before
+it starts: `docker compose ps` should show `portfolio-kafka` running
+on `:9092`, and `docker compose logs kafka` shows broker errors. If
+another process already holds port 9092 the container fails to start —
+stop the other process or change the host port mapping in
+`docker-compose.yml`.
+
+**No rows in the Delta table.** Check the order of the terminals: the
+producer must emit while the stream is running, because
+`startingOffsets=latest` ignores anything produced before the query
+started. Then run `src/batch_validation.py` — it reports the row count
+and fails on null keys or negative amounts, so an empty table and a
+bad table are distinguishable.
+
 ## Design notes
 
 - **Checkpointing** — the streaming query writes offsets and state to
