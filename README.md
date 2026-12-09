@@ -114,6 +114,26 @@ started. Then run `src/batch_validation.py` — it reports the row count
 and fails on null keys or negative amounts, so an empty table and a
 bad table are distinguishable.
 
+## Malformed events: the silent NULL row
+
+`from_json` never throws on bad JSON — an event the producer mangles
+parses to a NULL struct, so `select("e.*")` yields a row where every
+column is NULL. That row streams straight into Delta: the job stays
+green, the checkpoint advances, and nothing in the stream tells you
+the event was lost. The only thing that catches it today is
+`batch_validation.py`, which fails on null keys — but only if someone
+runs it.
+
+Two consequences follow. First, a bad producer deploy is silent until
+the next validation run, so validate on a schedule, not by hand.
+Second, a NULL row is indistinguishable from a legitimately empty
+event, so the fix is not a stricter schema — it is a dead-letter
+split: route rows where `event_id IS NULL` to a second Delta table
+(or back to an `events.dlq` Kafka topic) in the same micro-batch, so
+bad events are counted and inspectable instead of buried in the good
+table. The dedupe and watermark logic stays unchanged; only the write
+splits in two.
+
 ## Design notes
 
 - **Checkpointing** — the streaming query writes offsets and state to
