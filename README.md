@@ -10,12 +10,14 @@ medallion pipeline in `azure-medallion-lakehouse-pipeline`.
 ```
 producer.py                 Kafka topic            stream_to_delta.py
 (synthetic events)  ----->  events.raw    ----->   parse JSON (explicit schema)
-                                                    watermark 10 min
-                                                    dedupe on event_id
-                                                         |
-                                                         v
-                                              Delta table (data/delta/events)
-                                              + checkpoint (data/checkpoints)
+                                                    split on event_id
+                                                    /                 \
+                                     valid: watermark 10 min     malformed (NULL id):
+                                     dedupe on event_id          raw payload + Kafka
+                                            |                    coordinates
+                                            v                         v
+                                 Delta table (data/delta/events)   DLQ (data/delta/events_dlq)
+                                 + checkpoint (data/checkpoints)   + checkpoint (.../events-dlq)
                                                          |
                                               batch_validation.py (counts/QA)
 ```
@@ -85,7 +87,8 @@ python src/batch_validation.py            # terminal 3: verify the table
 — delete both together, never one alone:
 
 ```bash
-rm -rf data/checkpoints/events data/delta/events
+rm -rf data/checkpoints/events data/checkpoints/events-dlq \
+       data/delta/events data/delta/events_dlq
 ```
 
 A fresh checkpoint with an old table re-reads from
@@ -114,25 +117,38 @@ started. Then run `src/batch_validation.py` — it reports the row count
 and fails on null keys or negative amounts, so an empty table and a
 bad table are distinguishable.
 
-## Malformed events: the silent NULL row
+## Malformed events: dead-letter split, not a silent NULL row
 
 `from_json` never throws on bad JSON — an event the producer mangles
 parses to a NULL struct, so `select("e.*")` yields a row where every
-column is NULL. That row streams straight into Delta: the job stays
-green, the checkpoint advances, and nothing in the stream tells you
-the event was lost. The only thing that catches it today is
-`batch_validation.py`, which fails on null keys — but only if someone
-runs it.
+column is NULL. Left alone, that row streams straight into Delta:
+the job stays green, the checkpoint advances, and nothing tells you
+the event was lost. `batch_validation.py` would catch the null keys,
+but only if someone runs it.
 
-Two consequences follow. First, a bad producer deploy is silent until
-the next validation run, so validate on a schedule, not by hand.
-Second, a NULL row is indistinguishable from a legitimately empty
-event, so the fix is not a stricter schema — it is a dead-letter
-split: route rows where `event_id IS NULL` to a second Delta table
-(or back to an `events.dlq` Kafka topic) in the same micro-batch, so
-bad events are counted and inspectable instead of buried in the good
-table. The dedupe and watermark logic stays unchanged; only the write
-splits in two.
+So `stream_to_delta.py` splits the parsed stream on `event_id`
+*before* anything else:
+
+- **Valid** (`event_id IS NOT NULL`) — watermark, dedupe, then the
+  events Delta table, exactly as before.
+- **Malformed** (`event_id IS NULL`) — the raw payload plus its Kafka
+  topic/partition/offset/timestamp go to a dead-letter Delta table
+  (`data/delta/events_dlq`, `--dlq` to move it), where bad events are
+  counted, inspectable, and replayable once the producer is fixed.
+
+The split has to come first, and that is the subtle part: a malformed
+row has NULL `event_time`, so the watermark would discard it as
+hopelessly late, and NULL `event_id` would make `dropDuplicates`
+collapse every bad row into one. Routing after the watermark — the
+obvious place — would dead-letter nothing. The two branches run as
+two streaming queries over the same topic, each with its own
+checkpoint (`events` and `events-dlq`), so each stays exactly-once;
+the price is reading the topic twice.
+
+One honest limit: the split catches unparseable JSON and missing
+`event_id`. Field-level drift — say `amount` arriving as a string —
+still parses, with that one field NULLed by `from_json`, and lands in
+the events table. That is what `batch_validation.py` remains for.
 
 ## Design notes
 
@@ -161,6 +177,6 @@ splits in two.
 ```
 docker-compose.yml        single-broker Kafka (KRaft, no ZooKeeper)
 src/producer.py           synthetic clickstream/order events
-src/stream_to_delta.py    Kafka -> Delta streaming job
+src/stream_to_delta.py    Kafka -> Delta streaming job (+ DLQ split)
 src/batch_validation.py   batch counts + quality checks over the table
 ```
