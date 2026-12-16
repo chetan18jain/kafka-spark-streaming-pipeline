@@ -168,9 +168,14 @@ the events table. That is what `batch_validation.py` remains for.
   rather than schema inference, so a malformed producer change fails
   loudly instead of silently nulling columns.
 - **Batch validation** — `src/batch_validation.py` re-reads the Delta
-  table in batch mode and fails on null keys or negative amounts: the
-  same table serves both the stream and batch QA, which is the
-  lakehouse point.
+  table in batch mode and fails on null keys, duplicate `event_id`s
+  (the exactly-once claim, checked rather than assumed) or negative
+  amounts, collecting every problem in one aggregation pass instead
+  of a `count()` scan per check. An empty table also fails unless
+  `--allow-empty` is passed: zero rows with zero problems is exactly
+  what a stream that never landed anything looks like. The same
+  table serves both the stream and batch QA, which is the lakehouse
+  point.
 
 ## Layout
 
