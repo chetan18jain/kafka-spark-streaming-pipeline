@@ -8,11 +8,12 @@ Delta transaction log prevents duplicate commits.
 
 Malformed events do not reach the events table. ``from_json`` never
 throws: unparseable JSON (or JSON with no ``event_id``) parses to a
-NULL id, so those rows are split off *before* the watermark -- a NULL
-``event_time`` would otherwise be dropped by the watermark and lost
-silently -- and written, raw payload and Kafka coordinates intact, to
-a dead-letter Delta table where they can be inspected and replayed
-after the producer is fixed.
+NULL id, and a missing/unparseable ``event_time`` parses to a NULL
+timestamp even when the id is fine. Both are split off *before* the
+watermark -- a NULL ``event_time`` would otherwise be dropped by the
+watermark and lost silently -- and written, raw payload and Kafka
+coordinates intact, to a dead-letter Delta table where they can be
+inspected and replayed after the producer is fixed.
 
 Usage:
   spark-submit src/stream_to_delta.py --bootstrap localhost:9092
@@ -62,22 +63,41 @@ def parse_events(raw):
             .select("e.*", "raw_value", "kafka_topic", "kafka_partition",
                     "kafka_offset", "kafka_timestamp"))
 
+def malformed_condition():
+    """True for rows that must not reach the watermark/dedupe.
+
+    Three ways to be malformed, not one: NULL event_id (unparseable
+    JSON or no id), a blank event_id ("" passes IS NOT NULL, then
+    dropDuplicates collapses every blank-id event into one), and
+    NULL event_time with a perfectly good id (missing or unparseable
+    timestamp -- the watermark silently discards NULL event times,
+    so splitting on event_id alone still loses those events with no
+    trace anywhere).
+    """
+    return (F.col("event_id").isNull()
+            | (F.trim(F.col("event_id")) == "")
+            | F.col("event_time").isNull())
+
 def split_events(parsed):
     """Return (valid, malformed) streams from the parsed stream.
 
     The split must happen before withWatermark/dropDuplicates: a
-    malformed row has NULL event_time and NULL event_id, so the
+    malformed row has NULL event_time and/or NULL event_id, so the
     watermark would discard it and dedupe would collapse every bad
     row into one. Valid rows keep the watermark + dedupe; malformed
-    rows bypass both and keep their raw payload for the DLQ.
+    rows bypass both and keep their raw payload for the DLQ. The two
+    filters are exact complements (``~malformed`` vs ``malformed``),
+    so every row lands in exactly one branch -- note the negation is
+    safe here only because malformed_condition() is never NULL: the
+    IS NULL terms make it true whenever a comparison would be NULL.
     """
-    valid = (parsed.filter(F.col("event_id").isNotNull())
+    valid = (parsed.filter(~malformed_condition())
              .select(*EVENT_COLUMNS)
              # Drop events more than 10 minutes late relative to the
              # watermark; state for dedupe can then be cleaned up.
              .withWatermark("event_time", "10 minutes")
              .dropDuplicates(["event_id"]))
-    malformed = (parsed.filter(F.col("event_id").isNull())
+    malformed = (parsed.filter(malformed_condition())
                  .select("raw_value", "kafka_topic", "kafka_partition",
                          "kafka_offset", "kafka_timestamp"))
     return valid, malformed
