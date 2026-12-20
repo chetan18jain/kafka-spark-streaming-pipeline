@@ -10,9 +10,9 @@ medallion pipeline in `azure-medallion-lakehouse-pipeline`.
 ```
 producer.py                 Kafka topic            stream_to_delta.py
 (synthetic events)  ----->  events.raw    ----->   parse JSON (explicit schema)
-                                                    split on event_id
+                                                    split valid / malformed
                                                     /                 \
-                                     valid: watermark 10 min     malformed (NULL id):
+                                     valid: watermark 10 min     malformed (no id/time):
                                      dedupe on event_id          raw payload + Kafka
                                             |                    coordinates
                                             v                         v
@@ -126,12 +126,16 @@ the job stays green, the checkpoint advances, and nothing tells you
 the event was lost. `batch_validation.py` would catch the null keys,
 but only if someone runs it.
 
-So `stream_to_delta.py` splits the parsed stream on `event_id`
-*before* anything else:
+So `stream_to_delta.py` splits the parsed stream *before* anything
+else. Malformed means any of: `event_id IS NULL`, a blank
+`event_id` (`""` passes `IS NOT NULL`, then dedupe collapses every
+blank-id event into one), or `event_time IS NULL` with a perfectly
+good id — splitting on the id alone still loses that last kind,
+because the watermark silently discards NULL event times:
 
-- **Valid** (`event_id IS NOT NULL`) — watermark, dedupe, then the
+- **Valid** (none of the above) — watermark, dedupe, then the
   events Delta table, exactly as before.
-- **Malformed** (`event_id IS NULL`) — the raw payload plus its Kafka
+- **Malformed** — the raw payload plus its Kafka
   topic/partition/offset/timestamp go to a dead-letter Delta table
   (`data/delta/events_dlq`, `--dlq` to move it), where bad events are
   counted, inspectable, and replayable once the producer is fixed.
@@ -145,8 +149,8 @@ two streaming queries over the same topic, each with its own
 checkpoint (`events` and `events-dlq`), so each stays exactly-once;
 the price is reading the topic twice.
 
-One honest limit: the split catches unparseable JSON and missing
-`event_id`. Field-level drift — say `amount` arriving as a string —
+One honest limit: the split catches unparseable JSON, missing/blank
+`event_id` and missing/unparseable `event_time`. Other field-level drift — say `amount` arriving as a string —
 still parses, with that one field NULLed by `from_json`, and lands in
 the events table. That is what `batch_validation.py` remains for.
 
