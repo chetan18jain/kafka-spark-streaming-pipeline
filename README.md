@@ -171,6 +171,15 @@ the events table. That is what `batch_validation.py` remains for.
 - **Explicit schema** — events are parsed with a declared `StructType`
   rather than schema inference, so a malformed producer change fails
   loudly instead of silently nulling columns.
+- **Producer key + delivery failures** — `src/producer.py` keys every
+  event by `user_id`, because Kafka guarantees order only within a
+  partition and the default partitioner hashes the key: one user's
+  click → cart → order then stays on one partition in send order,
+  instead of round-robining across partitions with no key. And
+  `send()` is asynchronous — `acks="all"` surfaces nothing by itself,
+  failure arrives only via the returned future — so the producer
+  collects errbacks, flushes, and exits non-zero naming the failed
+  `event_id`s rather than printing "Done" for events that never landed.
 - **Batch validation** — `src/batch_validation.py` re-reads the Delta
   table in batch mode and fails on null keys, duplicate `event_id`s
   (the exactly-once claim, checked rather than assumed) or negative
