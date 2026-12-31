@@ -149,10 +149,22 @@ two streaming queries over the same topic, each with its own
 checkpoint (`events` and `events-dlq`), so each stays exactly-once;
 the price is reading the topic twice.
 
-One honest limit: the split catches unparseable JSON, missing/blank
-`event_id` and missing/unparseable `event_time`. Other field-level drift — say `amount` arriving as a string —
-still parses, with that one field NULLed by `from_json`, and lands in
-the events table. That is what `batch_validation.py` remains for.
+The split also covers the fields each event type needs, because
+field-level drift otherwise lands in the events table: an order
+whose `amount` arrives as a string parses with that one field
+NULLed by `from_json`, and batch validation's `amount < 0` check
+cannot see it (`NULL < 0` is NULL, not true), so revenue sums
+silently skip the order. An order must therefore carry
+`product_id`, `quantity > 0` and `amount >= 0`; a click must carry
+a `page`; `user_id` must be present (it is the producer's
+partition key); and an unknown `event_type` is dead-lettered
+rather than stored as a type no downstream job knows. The
+type-gated checks are false for the other type even though its
+fields are NULL — a click's NULL `quantity` is expected, not
+malformed. What still slips through is drift in fields a type
+does not need (a stray `page` on an order is stored as sent) and
+extra JSON fields, which `from_json` drops against the explicit
+schema.
 
 ## Design notes
 
