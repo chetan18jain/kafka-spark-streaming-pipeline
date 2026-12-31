@@ -63,20 +63,49 @@ def parse_events(raw):
             .select("e.*", "raw_value", "kafka_topic", "kafka_partition",
                     "kafka_offset", "kafka_timestamp"))
 
+def _blank(column):
+    return F.col(column).isNull() | (F.trim(F.col(column)) == "")
+
+
 def malformed_condition():
     """True for rows that must not reach the watermark/dedupe.
 
-    Three ways to be malformed, not one: NULL event_id (unparseable
-    JSON or no id), a blank event_id ("" passes IS NOT NULL, then
-    dropDuplicates collapses every blank-id event into one), and
-    NULL event_time with a perfectly good id (missing or unparseable
-    timestamp -- the watermark silently discards NULL event times,
-    so splitting on event_id alone still loses those events with no
-    trace anywhere).
+    Identity/time first: NULL event_id (unparseable JSON or no id),
+    a blank event_id ("" passes IS NOT NULL, then dropDuplicates
+    collapses every blank-id event into one), and NULL event_time
+    with a perfectly good id (missing or unparseable timestamp --
+    the watermark silently discards NULL event times, so splitting
+    on event_id alone still loses those events with no trace).
+
+    Then the fields the event type actually needs. Field-level
+    drift used to land in the events table: an order whose amount
+    arrives as a string parses with amount NULL (from_json nulls
+    the one field, not the row), and batch validation's
+    ``amount < 0`` check cannot see it -- NULL < 0 is NULL, not
+    true -- so revenue sums silently skipped the order. So an
+    order must carry product_id, quantity > 0 and amount >= 0, a
+    click must carry a page, user_id must be present (it is the
+    producer's partition key; a blank one also breaks per-user
+    ordering), and an unknown event_type is dead-lettered rather
+    than stored as a type no downstream job knows. The type-gated
+    terms are false for the other type even though its fields are
+    NULL (``false & true`` is false), and the IS NULL terms keep
+    the whole condition from ever being NULL, so the valid filter
+    ``~malformed`` stays an exact complement.
     """
-    return (F.col("event_id").isNull()
-            | (F.trim(F.col("event_id")) == "")
-            | F.col("event_time").isNull())
+    is_order = F.col("event_type") == "order"
+    is_click = F.col("event_type") == "click"
+    return (_blank("event_id")
+            | F.col("event_time").isNull()
+            | _blank("user_id")
+            | F.col("event_type").isNull()
+            | ~F.col("event_type").isin("click", "order")
+            | (is_click & _blank("page"))
+            | (is_order & (_blank("product_id")
+                           | F.col("quantity").isNull()
+                           | (F.col("quantity") <= 0)
+                           | F.col("amount").isNull()
+                           | (F.col("amount") < 0))))
 
 def split_events(parsed):
     """Return (valid, malformed) streams from the parsed stream.
